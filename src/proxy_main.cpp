@@ -1,5 +1,6 @@
 #include <unistd.h>
 #include <sys/socket.h>
+#include <algorithm>
 #include <cstdio>
 #include <vector>
 #include <limits.h>
@@ -11,11 +12,21 @@
 #include "proxy.h"
 
 #ifdef LOCAL_DMA
+#include <omp.h>
 #include "dma.h"
 #endif
 
+#include <execinfo.h>
+#include <csignal>
+static void dc_segv(int sig) {          // print a backtrace on crash (needs -g -rdynamic to resolve names)
+  void *bt[64]; int n = backtrace(bt, 64);
+  fprintf(stderr, "\n=== proxy caught signal %d, backtrace: ===\n", sig);
+  backtrace_symbols_fd(bt, n, 2); fflush(stderr); _exit(139);
+}
+
 int main(int argc, char **argv)
 {
+  signal(SIGSEGV, dc_segv); signal(SIGABRT, dc_segv);
   CHECK_MPI(MPI_Init(NULL, NULL));
 
   int lsock = buddy::tcp_listen(buddy::LOCAL_PORT);
@@ -131,7 +142,12 @@ int main(int argc, char **argv)
 
   // Assumption: ranks on same node are adjacent
   // Connect all DPU pairs
+#ifdef BUDDY_FABRIC
+  int *rsock = new int[num_remotes]; bool *rsrv = new bool[num_remotes];   // deferred to DocaRdma
+  buddy::rdma::QP *remote_qps = nullptr;
+#else
   auto remote_qps = new buddy::rdma::QP[num_remotes];
+#endif
 
   int local_node = local_min / local_size;
   for (int node = 0; node < local_node; node++) {
@@ -140,8 +156,12 @@ int main(int argc, char **argv)
     buddy::full_write(socket, (char *)&local_node, sizeof(local_node));
     buddy::full_write(socket, (char *)&node, sizeof(node));
 
+#ifdef BUDDY_FABRIC
+    rsock[node] = socket; rsrv[node] = false;
+#else
     new (&remote_qps[node]) buddy::rdma::QP(remote_cqs, socket, false);
     close(socket);
+#endif
   }
 
   for (int i = 0; i < num_remotes - local_node; i++) {
@@ -154,8 +174,12 @@ int main(int argc, char **argv)
     CHECK(to_node == local_node);
     CHECK(from_node > local_node);
 
+#ifdef BUDDY_FABRIC
+    rsock[from_node-1] = socket; rsrv[from_node-1] = true;
+#else
     new (&remote_qps[from_node-1]) buddy::rdma::QP(remote_cqs, socket, true);
     close(socket);
+#endif
   }
 
   close(remote_lsock);
@@ -164,7 +188,7 @@ int main(int argc, char **argv)
   address_table = nullptr;
 
 #ifdef LOCAL_DMA
-  buddy::dma::Engine dma_engine(conn_count, conn_list);
+  buddy::dma::Engine dma_engine(conn_count, omp_get_max_threads(), conn_list);
 #endif
 
   buddy::dpu::ProxyConfig config;
@@ -181,6 +205,10 @@ int main(int argc, char **argv)
   if (env && *env)
     config.quiet_time = strtod(env, NULL);
 
+  env = getenv("BUDDY_DOCA_EVENT_US");
+  if (env && *env)
+    config.doca_event_us = strtod(env, NULL);
+
   env = getenv("BUDDY_D2D_SIZE");
   if (env && *env)
     config.d2d_size = atoi(env);
@@ -193,6 +221,14 @@ int main(int argc, char **argv)
   if (env && *env)
     config.bufcount_local = atoi(env);
 
+  env = getenv("BUDDY_D2D_MODE");   // send (push, default) | read (pull) | write (one-sided)
+  if (env && *env) {
+    if (!strcmp(env, "send"))       config.d2d_mode = buddy::dpu::D2D_SEND;
+    else if (!strcmp(env, "read"))  config.d2d_mode = buddy::dpu::D2D_READ;
+    else if (!strcmp(env, "write")) config.d2d_mode = buddy::dpu::D2D_WRITE;
+    else FAIL("BUDDY_D2D_MODE must be send|read|write, got " << env);
+  }
+
   config.h2d_size = h2d_size;
   config.d2h_size = d2h_size;
 
@@ -201,6 +237,24 @@ int main(int argc, char **argv)
     std::cout << config;
     std::cout << "===================" << std::endl;
   }
+
+#ifdef BUDDY_FABRIC
+  // D2D over doca_rdma. fabric_mem = send half | recv half | ctrl (READY/ACK descriptors).
+  // Same product as d2d_depth in the Proxy: without the thread term the staging is short and the
+  // recv slots index past it.
+  const unsigned threads = (unsigned)buddy::dpu::get_num_threads();
+  const unsigned lanes = std::min(buddy::fabric_lanes(), threads);
+  // Slots are per thread, lanes are per engine: a thread owns its slots and shares an engine.
+  size_t fabric_slots = (size_t)config.bufcount_remote * num_remotes * threads;
+  size_t fabric_len = 2 * fabric_slots * config.d2d_size + 2 * fabric_slots * 64;
+  char *fabric_mem = new char[fabric_len];
+  buddy::rdma::Fabric doca_fabric(num_remotes, fabric_mem, fabric_len, lanes);
+  for (int i = 0; i < num_remotes; i++) { doca_fabric.connect(i, rsock[i], rsrv[i]); close(rsock[i]); }
+  doca_fabric.wait_connected();
+  // wait_connected only proves the local ctx is RUNNING. Sending before the peer finishes its own
+  // doca_rdma_connect gets no ACK and exhausts transport retries (IO_FAILED at send_err).
+  MPI_Barrier(MPI_COMM_WORLD);
+#endif
 
   buddy::dpu::proxy_cqs cqs = {
     .local_srq = local_cqs.srq,
@@ -214,6 +268,9 @@ int main(int argc, char **argv)
       local_qps, remote_qps,
 #ifdef LOCAL_DMA
       &dma_engine,
+#endif
+#ifdef BUDDY_FABRIC
+      &doca_fabric, fabric_mem,
 #endif
       ranks, routing_table);
 

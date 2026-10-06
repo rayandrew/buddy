@@ -1,13 +1,15 @@
 #include <stdio.h>
 #include <unistd.h>
 #include <cassert>
+#include <cstdlib>
 #include "rdma.h"
 #include "util.h"
 #include "sockets.h"
 
 #define IB_PORT 1
 #define GID_INDEX 0
-#define COUNT 1000
+// Was a hardcoded 1000. BUDDY_QUEUE_DEPTH now sets it, and the DOCA leg reads the same value.
+#define COUNT (buddy::queue_depth())
 
 // TODO: This needs be less than the link MTU. Currently on Sleipner it is 1500
 // but we should consider increasing it to 5000.
@@ -207,6 +209,17 @@ QP::QP(server_cqs cqs, int connfd, bool inverse_server)
   setup_common(cqs.srq, connfd, inverse_server);
 }
 
+// Outstanding RDMA reads per QP (BUDDY_RD_ATOMIC). Default 1 = Buddy baseline (serializes
+// reads); raise it (up to the mlx5 cap ~16) as a tuning knob to pipeline pull-read.
+static uint8_t rd_atomic_depth()
+{
+  const char *e = getenv("BUDDY_RD_ATOMIC");
+  int v = (e && *e) ? atoi(e) : 1;
+  if (v < 1) v = 1;
+  if (v > 16) v = 16;
+  return (uint8_t)v;
+}
+
 void QP::setup_common(ibv_srq *srq, int connfd, bool inverse_server)
 {
   // Creates a Queue Pair:
@@ -220,6 +233,7 @@ void QP::setup_common(ibv_srq *srq, int connfd, bool inverse_server)
                     .max_recv_wr = COUNT,
                     .max_send_sge = 1,
                     .max_recv_sge = 1,
+                    .max_inline_data = 256,   // inline the small pull descriptors/acks
             },
             .qp_type = IBV_QPT_RC,
     };
@@ -268,7 +282,7 @@ void QP::setup_common(ibv_srq *srq, int connfd, bool inverse_server)
   qp_attr.path_mtu		= MTU;
   qp_attr.dest_qp_num	= remote_dest.qpn;
   qp_attr.rq_psn			= remote_dest.psn;
-  qp_attr.max_dest_rd_atomic	= 1;
+  qp_attr.max_dest_rd_atomic	= rd_atomic_depth();
   qp_attr.min_rnr_timer		    = 12;
 
 #if 0
@@ -300,7 +314,7 @@ void QP::setup_common(ibv_srq *srq, int connfd, bool inverse_server)
   qp_attr.rnr_retry	    = 7;
   //qp_attr.rnr_retry	    = 0;
   qp_attr.sq_psn	      = local_dest.psn;
-  qp_attr.max_rd_atomic = 1;
+  qp_attr.max_rd_atomic = rd_atomic_depth();
   if (ibv_modify_qp(qp, &qp_attr, IBV_QP_STATE | IBV_QP_TIMEOUT | IBV_QP_RETRY_CNT |
                                   IBV_QP_RNR_RETRY | IBV_QP_SQ_PSN | IBV_QP_MAX_QP_RD_ATOMIC))
   {
@@ -507,6 +521,29 @@ void QP::write_imm(uint32_t tag, void *buf, ibv_mr *mr, unsigned len, uint64_t r
   if (ibv_post_send(qp, &wr, &bad_wr)) {
     FAIL("Failed to ibv_post_send");
   }
+}
+
+// One-sided RDMA READ into local buf; completion lands on the send CQ tagged with wr_id.
+void QP::read(void *buf, ibv_mr *mr, unsigned len, uint64_t remote_addr, uint32_t rkey, uint64_t wr_id)
+{
+  struct ibv_sge list = {
+    .addr   = (uint64_t) buf,
+    .length = (uint32_t) len,
+    .lkey   = mr->lkey,
+  };
+
+  struct ibv_send_wr wr = {
+    .wr_id = wr_id,
+    .sg_list = &list,
+    .num_sge = 1,
+    .opcode = IBV_WR_RDMA_READ,
+    .send_flags = IBV_SEND_SIGNALED,
+    .wr = { .rdma = { .remote_addr = remote_addr, .rkey = rkey } },
+  };
+
+  struct ibv_send_wr *bad_wr;
+  if (ibv_post_send(qp, &wr, &bad_wr))
+    FAIL("Failed to ibv_post_send (read)");
 }
 
 } // namespace buddy::rdma
