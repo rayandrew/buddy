@@ -1,3 +1,5 @@
+#include <cstdio>
+#include <cstdlib>
 #include <mpi.h>
 #include <buddy.h>
 #include <request.h>
@@ -96,6 +98,15 @@ int main(int argc, char **argv)
       mean += t;
     }
     mean /= niter;
+
+    // Every round trip in loop order, for a comparison of the whole distribution.
+    if (const char *dump = getenv("BUDDY_LAT_DUMP")) {
+      if (FILE *f = fopen(dump, "w")) {
+        for (int i = 0; i < niter; i++)
+          fprintf(f, "%.9g\n", time[i]);
+        fclose(f);
+      }
+    }
 
     std::sort(std::begin(time), std::end(time));
     double median = time[niter/2];
