@@ -1,6 +1,7 @@
 #include <stdio.h>
 #include <unistd.h>
 #include <cassert>
+#include <cstdlib>
 #include "rdma.h"
 #include "util.h"
 #include "sockets.h"
@@ -269,7 +270,10 @@ void QP::setup_common(ibv_srq *srq, int connfd, bool inverse_server)
   qp_attr.dest_qp_num	= remote_dest.qpn;
   qp_attr.rq_psn			= remote_dest.psn;
   qp_attr.max_dest_rd_atomic	= 1;
-  qp_attr.min_rnr_timer		    = 12;
+  // BUDDY_MIN_RNR_TIMER: the IB code of the delay this receiver asks a sender to wait after a
+  // receive-buffer miss (12 = 0.64 ms, 0 = 655 ms).
+  const char *rnr = getenv("BUDDY_MIN_RNR_TIMER");
+  qp_attr.min_rnr_timer		    = rnr ? atoi(rnr) : 12;
 
 #if 0
   qp_attr.ah_attr.is_global	  = 0;
